@@ -183,14 +183,19 @@ func TestQueueDeadlineRemovesWaiter(t *testing.T) {
 		left, right := net.Pipe()
 		defer left.Close()
 		defer right.Close()
+		queued := func() int {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.waiters.Len()
+		}
 		go forwardStream(ctx, left, p, 1)
 		synctest.Wait()
-		if p.waiters.Len() != 1 {
+		if queued() != 1 {
 			t.Fatal("missing queue entry")
 		}
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		if p.waiters.Len() != 0 || m.waiting.Load() != 0 || m.queueTimeouts.Load() != 1 {
+		if queued() != 0 || m.waiting.Load() != 0 || m.queueTimeouts.Load() != 1 {
 			t.Fatal("timed out waiter not cleaned up")
 		}
 	})
