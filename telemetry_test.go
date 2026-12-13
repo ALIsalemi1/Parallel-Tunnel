@@ -174,20 +174,9 @@ func TestStatsIntervalValidation(t *testing.T) {
 
 func TestStallAwareSelectionAndFallback(t *testing.T) {
 	makeCarrier := func(active int) *carrier {
-		a, b := net.Pipe()
-		t.Cleanup(func() { a.Close(); b.Close() })
-		cfg := yamux.DefaultConfig()
-		cfg.EnableKeepAlive = false
-		client, e := yamux.Client(a, cfg)
-		if e != nil {
-			t.Fatal(e)
-		}
-		peer, e := yamux.Server(b, cfg)
-		if e != nil {
-			t.Fatal(e)
-		}
-		t.Cleanup(func() { client.Close(); peer.Close() })
-		return &carrier{session: client, active: active, observed: observeConn(a, newTelemetry("server"))}
+		c := testCarrier(t, newTelemetry("server"))
+		c.active = active
+		return c
 	}
 	p := newPool()
 	slow, healthy := makeCarrier(0), makeCarrier(1)

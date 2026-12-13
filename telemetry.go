@@ -19,6 +19,7 @@ type telemetryKey struct{}
 type telemetry struct {
 	role                                                                                      string
 	started                                                                                   time.Time
+	probeOK, probeErrors                                                                      atomic.Uint64
 	stallAvoided                                                                              atomic.Uint64
 	sequence                                                                                  atomic.Uint64
 	accepted, rejected, queueWaits, queueTimeouts, openErrors, backendErrors, handshakeErrors atomic.Uint64
@@ -97,12 +98,25 @@ func cpuStealTicks() (uint64, uint64, bool) {
 func (m *telemetry) snapshot() map[string]any {
 	var carrierBytesIn, carrierBytesOut uint64
 	var longestWrite int64
+	var sampled, failed int
+	var sumRTT, maxRTT int64
+	var slowestID uint64
 	var busiestID uint64
 	var pendingWrites int
 	var maxPendingMS int64
 	m.mu.Lock()
 	count := len(m.carriers)
 	for c := range m.carriers {
+		rtt := c.rttNS.Load()
+		if rtt > 0 {
+			sampled++
+			sumRTT += rtt
+			if rtt > maxRTT {
+				maxRTT, slowestID = rtt, c.id
+			}
+		} else if rtt < 0 {
+			failed++
+		}
 		carrierBytesIn += c.readBytes.Load()
 		carrierBytesOut += c.writeBytes.Load()
 		w := c.maxWriteNS.Load()
@@ -150,6 +164,17 @@ func (m *telemetry) snapshot() map[string]any {
 		"heap_bytes":                samples[0].Value.Uint64(),
 		"goroutines":                samples[1].Value.Uint64(),
 	}
+	if m.role == "server" {
+		result["probe_success_total"] = m.probeOK.Load()
+		result["probe_error_total"] = m.probeErrors.Load()
+		result["probe_failed_carriers"] = failed
+		result["rtt_sampled_carriers"] = sampled
+		if sampled > 0 {
+			result["mean_smoothed_rtt_ms"] = float64(sumRTT) / float64(sampled) / 1e6
+			result["max_smoothed_rtt_ms"] = float64(maxRTT) / 1e6
+			result["max_rtt_carrier_id"] = slowestID
+		}
+	}
 	if total, steal, ok := cpuStealTicks(); ok {
 		if m.cpuTotal != 0 && total > m.cpuTotal && steal >= m.cpuSteal {
 			result["host_cpu_steal_pct"] = 100 * float64(steal-m.cpuSteal) / float64(total-m.cpuTotal)
@@ -173,12 +198,30 @@ type observedConn struct {
 	started                                       time.Time
 	readBytes, writeBytes                         atomic.Uint64
 	maxWriteNS, writingSince, lastRead, lastWrite atomic.Int64
+	rttNS                                         atomic.Int64 // 0 unknown, -1 failed, positive smoothed probe duration
 	firstError                                    atomic.Pointer[string]
 }
 
 func observeConn(conn net.Conn, m *telemetry) *observedConn {
 	return &observedConn{Conn: conn, owner: m, id: m.sequence.Add(1), started: time.Now()}
 }
+
+// The session handler is the sole writer. Keep 75% of the previous
+// estimate to avoid reacting to every short-lived spike.
+func (c *observedConn) recordProbe(elapsed time.Duration, err error) {
+	if err != nil {
+		c.rttNS.Store(-1)
+		c.owner.probeErrors.Add(1)
+		return
+	}
+	value := max(1, elapsed.Nanoseconds())
+	if previous := c.rttNS.Load(); previous > 0 {
+		value = previous + (value-previous)/4
+	}
+	c.rttNS.Store(value)
+	c.owner.probeOK.Add(1)
+}
+
 func (c *observedConn) Read(b []byte) (int, error) {
 	n, e := c.Conn.Read(b)
 	if n > 0 {

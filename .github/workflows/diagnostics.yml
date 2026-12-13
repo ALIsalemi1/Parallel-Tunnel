@@ -1,7 +1,7 @@
 name: Tunnel diagnostics checks
 on:
   push:
-    branches: [improve/telemetry]
+    branches: [improve/telemetry, experiment/adaptive-carriers]
   pull_request:
 permissions:
   contents: read

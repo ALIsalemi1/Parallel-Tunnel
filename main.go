@@ -38,6 +38,7 @@ type settings struct {
 	pingInterval, pingTimeout          time.Duration
 	statsInterval                      time.Duration
 	avoidStalledAfter                  time.Duration
+	adaptive                           bool
 	token                              [32]byte
 }
 
@@ -62,9 +63,10 @@ func run(ctx context.Context, args []string) error {
 	flags.DurationVar(&s.pingInterval, "ping-interval", 20*time.Second, "interval between carrier liveness probes")
 	flags.DurationVar(&s.pingTimeout, "ping-timeout", 30*time.Second, "carrier ping and write timeout")
 	flags.DurationVar(&s.statsInterval, "stats-interval", 30*time.Second, "diagnostic log interval; 0 disables telemetry, minimum 5s")
-	flags.DurationVar(&s.avoidStalledAfter, "avoid-stalled-after", 0, "prefer other carriers when a write stalls this long; 0 preserves stream-count balancing")
+	flags.DurationVar(&s.avoidStalledAfter, "avoid-stalled-after", 0, "prefer other carriers when a write stalls this long; 0 disables stall detection")
 	flags.IntVar(&s.streams, "streams", 32, "maximum simultaneous streams per carrier")
 	if server {
+		flags.BoolVar(&s.adaptive, "adaptive", false, "balance new streams using sampled carrier latency and load (requires telemetry)")
 		flags.StringVar(&s.localAddr, "listen", "127.0.0.1:1081", "forwarded TCP listener")
 		flags.StringVar(&s.certFile, "cert", "", "server PEM certificate")
 		flags.StringVar(&s.keyFile, "key", "", "server PEM private key")
@@ -80,6 +82,9 @@ func run(ctx context.Context, args []string) error {
 	}
 	if s.statsInterval < 0 || (s.statsInterval > 0 && s.statsInterval < 5*time.Second) {
 		return errors.New("stats-interval must be 0 or at least 5s")
+	}
+	if s.adaptive && s.statsInterval == 0 {
+		return errors.New("adaptive requires a nonzero stats-interval")
 	}
 	if s.avoidStalledAfter < 0 || (s.avoidStalledAfter > 0 && (s.avoidStalledAfter < time.Second || s.statsInterval == 0)) {
 		return errors.New("avoid-stalled-after must be 0 or at least 1s with telemetry enabled")
@@ -188,96 +193,6 @@ func authenticate(ctx context.Context, conn *tls.Conn, token [32]byte, admit fun
 	return conn.SetDeadline(time.Time{})
 }
 
-type carrier struct {
-	session  *yamux.Session
-	active   int
-	observed *observedConn
-}
-
-type pool struct {
-	mu       sync.Mutex
-	carriers []*carrier
-	changed  chan struct{}
-	next     int
-}
-
-func newPool() *pool { return &pool{changed: make(chan struct{})} }
-
-func (p *pool) signal() {
-	close(p.changed)
-	p.changed = make(chan struct{})
-}
-
-func (p *pool) add(c *carrier) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.carriers = append(p.carriers, c)
-	p.signal()
-}
-
-func (p *pool) remove(c *carrier) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i, current := range p.carriers {
-		if c == current {
-			last := len(p.carriers) - 1
-			p.carriers[i] = p.carriers[last]
-			p.carriers[last] = nil
-			p.carriers = p.carriers[:last]
-			p.signal()
-			return
-		}
-	}
-}
-
-func (p *pool) acquire(limit int, skip map[*carrier]bool) (*carrier, <-chan struct{}) {
-	return p.acquireAvoidingStalls(limit, skip, 0)
-}
-func (p *pool) acquireAvoidingStalls(limit int, skip map[*carrier]bool, threshold time.Duration) (*carrier, <-chan struct{}) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var choice *carrier
-	var chosenIndex int
-	var choiceStalled, sawStalled bool
-	var now int64
-	if threshold > 0 {
-		now = time.Now().UnixNano()
-	}
-	for i := range p.carriers {
-		index := (p.next + i) % len(p.carriers)
-		c := p.carriers[index]
-		if skip[c] || c.active >= limit || c.session.IsClosed() {
-			continue
-		}
-		stalled := false
-		if threshold > 0 && c.observed != nil {
-			started := c.observed.writingSince.Load()
-			stalled = started != 0 && now-started >= int64(threshold)
-		}
-		sawStalled = sawStalled || stalled
-		if choice == nil || (choiceStalled && !stalled) || (choiceStalled == stalled && c.active < choice.active) {
-			choice = c
-			chosenIndex = index
-			choiceStalled = stalled
-		}
-	}
-	if choice != nil {
-		if sawStalled && !choiceStalled && choice.observed != nil {
-			choice.observed.owner.stallAvoided.Add(1)
-		}
-		choice.active++
-		p.next = (chosenIndex + 1) % len(p.carriers)
-	}
-	return choice, p.changed
-}
-
-func (p *pool) release(c *carrier) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	c.active--
-	p.signal()
-}
-
 func serve(ctx context.Context, s settings, cfg *tls.Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -296,6 +211,7 @@ func serve(ctx context.Context, s settings, cfg *tls.Config) error {
 	log.Printf("carrier listener %s, forwarded TCP listener %s", tunnel.Addr(), forward.Addr())
 
 	p := newPool()
+	p.adaptive = s.adaptive
 	m := telemetryFrom(ctx)
 	slots := make(chan struct{}, s.carriers)
 	handshakes := make(chan struct{}, 32)
@@ -345,7 +261,9 @@ func serve(ctx context.Context, s settings, cfg *tls.Config) error {
 				return
 			}
 			defer session.Close()
-			c := &carrier{session: session, observed: observed}
+			lifetime, endCarrier := context.WithCancel(ctx)
+			defer endCarrier()
+			c := &carrier{session: session, observed: observed, lifetime: lifetime}
 			p.add(c)
 			defer p.remove(c)
 			if observed != nil {
@@ -355,7 +273,12 @@ func serve(ctx context.Context, s settings, cfg *tls.Config) error {
 			}
 			peer := raw.RemoteAddr()
 			log.Printf("carrier up: %s", peer)
-			<-session.CloseChan()
+			if s.adaptive {
+				c.sampleUntilClosed(s.pingInterval)
+			} else {
+				<-session.CloseChan()
+			}
+			endCarrier()
 			log.Printf("carrier down: %s", peer)
 		})
 	}()
@@ -425,7 +348,7 @@ func forwardStreamPolicy(ctx context.Context, conn net.Conn, p *pool, limit int,
 			return
 		default:
 		}
-		c, changed := p.acquireAvoidingStalls(limit, tried, threshold)
+		c, waiter := p.acquireAvoidingStalls(limit, tried, threshold)
 		if c == nil {
 			if m != nil && !waited {
 				waited = true
@@ -434,15 +357,29 @@ func forwardStreamPolicy(ctx context.Context, conn net.Conn, p *pool, limit int,
 			}
 			select {
 			case <-ctx.Done():
+				p.abandon(waiter)
 				return
 			case <-timer.C:
+				p.abandon(waiter)
 				if m != nil {
 					m.queueTimeouts.Add(1)
 				}
 				return
-			case <-changed:
+			case <-waiter.ready:
+				c = waiter.assigned
 				clear(tried)
-				continue
+				select {
+				case <-ctx.Done():
+					p.release(c)
+					return
+				case <-timer.C:
+					p.release(c)
+					if m != nil {
+						m.queueTimeouts.Add(1)
+					}
+					return
+				default:
+				}
 			}
 		}
 		opening := time.Now()
@@ -457,7 +394,7 @@ func forwardStreamPolicy(ctx context.Context, conn net.Conn, p *pool, limit int,
 				observeMax(&m.maxQueueNS, time.Since(started).Nanoseconds())
 				waited = false
 			}
-			relay(ctx, conn.(*net.TCPConn), stream)
+			relay(c.lifetime, conn.(*net.TCPConn), stream)
 			return
 		}
 		p.release(c)

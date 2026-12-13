@@ -19,15 +19,19 @@ import (
 
 func TestPoolWaiterWakesWhenCapacityReturns(t *testing.T) {
 	p := newPool()
-	// An empty pool exposes a notification that closes when a carrier arrives.
+	// An empty pool reserves the first available slot for the waiter.
 	c, changed := p.acquire(1, nil)
 	if c != nil {
 		t.Fatal("empty pool returned a carrier")
 	}
-	carrier := &carrier{}
+	carrier := testCarrier(t, newTelemetry("server"))
 	p.add(carrier)
 	select {
-	case <-changed:
+	case <-changed.ready:
+		if changed.assigned != carrier {
+			t.Fatal("wrong assignment")
+		}
+		p.release(carrier)
 	case <-time.After(time.Second):
 		t.Fatal("adding a carrier did not wake the waiter")
 	}
@@ -83,6 +87,11 @@ func TestPoolSupports40960ConcurrentStreams(t *testing.T) {
 }
 
 func TestCarrierFailureLeavesOtherStreamsAlive(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkCarrierFailure(t, false) })
+	t.Run("adaptive", func(t *testing.T) { checkCarrierFailure(t, true) })
+}
+
+func checkCarrierFailure(t *testing.T, adaptive bool) {
 	listen := func() net.Listener {
 		t.Helper()
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -97,7 +106,7 @@ func TestCarrierFailureLeavesOtherStreamsAlive(t *testing.T) {
 	forward.Close()
 	s := settings{
 		tunnelAddr: tunnel.Addr().String(), localAddr: forward.Addr().String(),
-		carriers: 2, streams: 4, pingInterval: time.Second, pingTimeout: 2 * time.Second,
+		adaptive: adaptive, carriers: 2, streams: 4, pingInterval: time.Second, pingTimeout: 2 * time.Second,
 	}
 	s.token[0] = 42
 	serverTLS, agentTLS := testTLS(t)
@@ -222,6 +231,16 @@ func TestCarrierFailureLeavesOtherStreamsAlive(t *testing.T) {
 		t.Fatal("stream on closed carrier survived")
 	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
 		t.Fatal("stream on closed carrier hung")
+	}
+	// The client on the failed carrier is still silent and has not closed its
+	// write side. Its relay must release the server slot independently.
+	m := telemetryFrom(ctx)
+	until = time.Now().Add(2 * time.Second)
+	for m.activeRelays.Load() != 1 {
+		if time.Now().After(until) {
+			t.Fatalf("silent client retained a relay after carrier loss: %d active", m.activeRelays.Load())
+		}
+		time.Sleep(time.Millisecond)
 	}
 	if _, err := second.Write([]byte{'x'}); err != nil {
 		t.Fatal(err)
